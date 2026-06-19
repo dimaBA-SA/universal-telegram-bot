@@ -1,0 +1,62 @@
+@startuml
+
+actor "Пользователь" as User
+participant "Telegram" as Telegram
+participant "TelegramBot" as TelegramBot
+participant "BotGateway" as BotGateway
+participant "KeyCloak" as KeyCloak
+database "RedisBotGateway" as RedisBotGateway
+database "RedisTelegramBot" as RedisTelegramBot
+database "PostgreSQL" as PostgreSQL
+
+User -> TelegramBot : button: "Начать" || /start
+
+group POST/login-link
+    TelegramBot -> BotGateway : POST/login-link
+
+    BotGateway -> PostgreSQL : SELECT telegram_user_id FROM auth_pending_session
+
+    opt telegram_user_id not found
+        BotGateway -> PostgreSQL : INSERT INTO auth_pending_session VALUES (session_id, telegram_user_id)
+    end
+
+    BotGateway --> TelegramBot : KeyCloak auth link
+end
+
+User -> TelegramBot : button: "Перейти к авторизации" (state: uuid)
+TelegramBot --> User : KeyCloak auth link
+
+User -> KeyCloak : show: KeyCloak auth link
+User -> KeyCloak : enter: login, password
+
+KeyCloak -> BotGateway : GET/exchange/{code, uuid}
+
+group GET/exchange
+    BotGateway -> PostgreSQL : SELECT telegram_user_id FROM auth_pending_session WHERE session_id=?
+
+    BotGateway -> KeyCloak : POST /saml.hse.ru/realms/hse/protocol/openid-connect/token?code
+    KeyCloak --> BotGateway : accessToken, refreshToken
+
+    BotGateway -> PostgreSQL : EXISTS (SELECT email FROM users WHERE telegram_id=?)
+
+    alt email found
+        BotGateway -> PostgreSQL : UPDATE users SET first_name=?, last_name=? WHERE email=?
+    else email not found
+        BotGateway -> PostgreSQL : INSERT INTO users VALUES (email, telegram_id, first_name, last_name)
+    end
+
+    BotGateway -> RedisBotGateway : save: bot:tokens:${telegramUserId}:${accessToken}
+    BotGateway -> RedisBotGateway : save: bot:tokens:${telegramUserId}:${refreshToken}
+
+    BotGateway -> BotGateway : create: auth:token:${authToken}:${telegramUserId}, key TTL = 30 дней
+
+    BotGateway -> RedisBotGateway : save: auth:token:${authToken}:${telegramUserId}
+
+    BotGateway --> TelegramBot : https://t.me/hse_super_bot?start=authToken
+end
+
+User -> TelegramBot : /start?authToken
+
+TelegramBot -> RedisTelegramBot : save: user:authToken:${telegramUserId}:${authToken}, key TTL = 30 дней
+
+@enduml
